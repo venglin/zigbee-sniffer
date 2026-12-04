@@ -772,7 +772,8 @@ function renderNetworks() {
     else if (net.security) badges.push(`<span class="badge">encrypted (NWK key)</span>`);
     else if (net.security === false) badges.push(`<span class="badge">unencrypted</span>`);
     if (net.permit_join) badges.push(`<span class="badge warn">permit join open</span>`);
-    if (!net.zigbee && net.inter_pan) badges.push(`<span class="badge">Inter-PAN only</span>`);
+    if (!net.zigbee && net.thread) badges.push(`<span class="badge">Thread / 6LoWPAN</span>`);
+    else if (!net.zigbee && net.inter_pan) badges.push(`<span class="badge">Inter-PAN only</span>`);
     if (net.green_power) badges.push(`<span class="badge">Green Power</span>`);
     if (isStale(net.last_seen)) badges.push(`<span class="badge">silent ${ago(net.last_seen).replace(" ago", "")}</span>`);
     return `<li class="net${off ? " off" : ""}${S.selectedNet === net.pan ? " selected" : ""}">
@@ -935,7 +936,7 @@ function networkDetails(net) {
     .map(([k, v]) => (k === "unknown" ? `${v} of unknown role` : plural(v, ROLE_COUNT[k]))).join(", ");
   return `<div class="panel-head">
       <span class="swatch" style="margin-top:5px;background:${slotVar(net.pan)}"></span>
-      <div><h3>PAN ${panHex(net.pan)}</h3><div class="sub">${net.zigbee ? "Zigbee network" : "802.15.4 network"}</div></div>
+      <div><h3>PAN ${panHex(net.pan)}</h3><div class="sub">${net.zigbee ? "Zigbee network" : net.thread ? "Thread / 6LoWPAN network" : "802.15.4 network"}</div></div>
       <button class="close" data-close aria-label="Close">×</button>
     </div>
     ${kv([
@@ -950,6 +951,7 @@ function networkDetails(net) {
       ["Frames", net.frames.toLocaleString()],
       ["Green Power", net.green_power || null],
       ["Inter-PAN", net.inter_pan || null],
+      ["Thread / 6LoWPAN", net.thread || null],
       ["First seen", clock(net.first_seen)],
       ["Last seen", `${clock(net.last_seen)} · ${ago(net.last_seen)}`],
     ])}

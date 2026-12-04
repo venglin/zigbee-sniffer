@@ -159,3 +159,52 @@ def test_pcap_layout():
     pkt = raw[40 : 40 + caplen]
     hdr_len = struct.unpack_from("<H", pkt, 2)[0]
     assert hdr_len % 4 == 0 and pkt[hdr_len:] == b"\x02\x00\x6a\xe4\x79"
+
+
+EXT = bytes.fromhex("0102030405060708")
+
+
+def test_thread_mle_advertisement_is_not_inter_pan():
+    # Data, PAN ID compression, short dst 0xffff, extended src; 6LoWPAN IPHC to
+    # ff02::1 with UDP NHC 19788 -> 19788 (MLE). The IPHC low bits (11) used to
+    # make this look like a Zigbee Inter-PAN frame.
+    mle = bytes.fromhex("7f3b01f04d4c4d4c") + bytes.fromhex("0015d2e823000000000a0b") + bytes(20)
+    psdu = mac.add_fcs(bytes.fromhex("41d8017788ffff") + EXT + mle)
+    m = mac.parse(psdu)
+    assert "Inter-PAN" not in m.summary()
+    assert "6LoWPAN IPHC ff02::1 UDP 19788->19788 (Thread MLE)" in m.summary()
+    assert mac.decode_nwk(mle) == mac.NWK_6LOWPAN
+
+
+def test_zigbee_inter_pan_stub_header_still_recognised():
+    payload = bytes.fromhex("0b00") + bytes.fromhex("0300001000c05e0001")
+    assert mac.decode_nwk(payload) == mac.NWK_INTER_PAN
+    psdu = mac.add_fcs(bytes.fromhex("01c801ffffffff3412") + EXT + payload)
+    assert "Zigbee Inter-PAN" in mac.parse(psdu).summary()
+
+
+def test_thread_mode2_mac_security():
+    # Secured data frame to broadcast PAN/address, source PAN + extended source,
+    # aux header: level 5, key-id mode 2, key source ffffffff, key index ff.
+    aux = bytes([0x15]) + struct.pack("<I", 0x169F) + b"\xff" * 4 + b"\xff"
+    psdu = mac.add_fcs(bytes.fromhex("09d8d8ffffffff7788") + EXT + aux + bytes(30))
+    m = mac.parse(psdu)
+    assert m.security and m.key_id_mode == 2 and m.thread_mode2
+    assert "key-id mode 2: Thread well-known key, MLE Discovery" in m.summary()
+
+
+def test_6lowpan_dispatch_never_matches_zigbee_pro():
+    for b0 in range(256):
+        proto = (b0 >> 2) & 0x0F
+        if proto in (2, 3):  # Zigbee PRO / Green Power frame control
+            assert not mac.is_6lowpan(bytes([b0, 0]))
+
+
+def test_netmap_counts_thread_frames():
+    from zbdemod.netmap import NetworkMap
+
+    nm = NetworkMap()
+    mle = bytes.fromhex("7f3b01f04d4c4d4c") + bytes(20)
+    nm.add(mac.add_fcs(bytes.fromhex("41d8017788ffff") + EXT + mle), 1.0, channel=11, rssi=-40.0)
+    net = nm.networks[0x8877]
+    assert net.thread == 1 and net.inter_pan == 0 and not net.zigbee

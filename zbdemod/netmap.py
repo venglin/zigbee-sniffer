@@ -264,6 +264,7 @@ class Network:
         self.frames = 0
         self.green_power = 0
         self.inter_pan = 0
+        self.thread = 0  # 6LoWPAN frames and MAC-secured (non-Zigbee) frames
         self.decrypted = 0
         self.mic_failed = 0
         self.aps_encrypted = 0
@@ -501,6 +502,11 @@ class NetworkMap:
             self._beacon(m, net, src, wall)
         elif m.frame_type == 3 and m.payload:
             self._mac_command(m, pan, src, dst, link, wall)
+        elif m.frame_type == 1 and m.security:
+            # Zigbee secures at the NWK layer; MAC security means another stack.
+            net.thread += 1
+            if src and m.thread_mode2:
+                src.add_role("unknown", "sends Thread MLE Discovery frames")
         elif m.frame_type == 1 and m.payload:
             self._nwk(m, net, src, dst, link, wall)
 
@@ -564,6 +570,11 @@ class NetworkMap:
             return
         if n == mac.NWK_GREEN_POWER:
             net.green_power += 1
+            return
+        if n == mac.NWK_6LOWPAN:
+            net.thread += 1
+            if src:
+                src.add_role("unknown", "sends 6LoWPAN frames (Thread)")
             return
         if n == mac.NWK_INTER_PAN:
             net.inter_pan += 1
@@ -901,6 +912,7 @@ class NetworkMap:
                         "frames": net.frames,
                         "green_power": net.green_power,
                         "inter_pan": net.inter_pan,
+                        "thread": net.thread,
                         "decrypted": net.decrypted,
                         "mic_failed": net.mic_failed,
                         "aps_encrypted": net.aps_encrypted,
