@@ -63,6 +63,11 @@ def _load_library() -> ctypes.CDLL:
 class HackRF:
     """Streaming receiver. Samples arrive as raw int8 IQ `bytes` on `self.queue`."""
 
+    sample_format = "cs8"
+    bytes_per_sample = 2
+    name = "HackRF One"
+    error = None
+
     def __init__(self, serial: str | None = None, queue_blocks: int = 512):
         self.lib = lib = _load_library()
         vp = ctypes.c_void_p
@@ -135,11 +140,17 @@ class HackRF:
         self._check(self.lib.hackrf_set_amp_enable(self.dev, 1 if amp else 0), "set_amp_enable")
         self.lna_db, self.vga_db, self.amp = lna, vga, amp
 
-    def retune(self, freq_hz: float, settle_bytes: int = 0) -> None:
-        """Change frequency while streaming; drops queued and `settle_bytes` of new data."""
+    def describe(self) -> str:
+        return (
+            f"{self.name}, LNA {self.lna_db} dB, VGA {self.vga_db} dB, amp {'on' if self.amp else 'off'}, "
+            f"BB filter {self.bb_filter_hz / 1e6:g} MHz"
+        )
+
+    def retune(self, freq_hz: float, settle_samples: int = 0) -> None:
+        """Change frequency while streaming; drops queued and `settle_samples` of new data."""
         self._check(self.lib.hackrf_set_freq(self.dev, int(round(freq_hz))), "set_freq")
         with self._lock:
-            self._discard = settle_bytes
+            self._discard = settle_samples * self.bytes_per_sample
             while True:
                 try:
                     self.queue.get_nowait()

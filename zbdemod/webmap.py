@@ -2,7 +2,7 @@
 
 A small HTTP server (standard library only) serves the page in zbdemod/web/
 and a JSON snapshot of the NetworkMap. The capture runs in the main thread:
-live from the HackRF (one channel, or hopping over several), or from
+live from the radio (HackRF or USRP; one channel, or hopping over several), or from
 recordings / PCAP files.
 
     GET  /                 the map page
@@ -211,13 +211,14 @@ class MapSink(cli.Printer):
 
 def capture_live(args, model: NetworkMap, ctl: Control, sink: MapSink) -> int:
     plan_v, channels, dwell = ctl.plan()
-    dev = cli._open_hackrf(args, channels[0])
+    dev = cli.open_sdr(args, channels[0])
+    print(f"# {dev.describe()}", file=sys.stderr)
     stream = cli._Stream(dev, args.fs)
-    settle = int(0.08 * args.fs) * 2  # bytes to drop after a retune
+    settle = int(cli.SETTLE_S * args.fs)  # samples to drop after a retune
     idx, cur = 0, channels[0]
     demod = cli.make_demod(args, cur, args.offset, args.fs)
     t_switch = time.time() + dwell
-    ctl.update(current=cur, lna=dev.lna_db, vga=dev.vga_db, amp=dev.amp, started=time.time())
+    ctl.update(current=cur, radio=dev.describe(), sdr=dev.sample_format, started=time.time())
     dev.start()
     busy, t_begin, t_stat = 0.0, time.time(), 0.0
     rc = 0
@@ -241,7 +242,7 @@ def capture_live(args, model: NetworkMap, ctl: Control, sink: MapSink) -> int:
             iq = stream.next_iq(timeout=0.5)
             if iq is None:
                 if not dev.is_streaming():
-                    print("# HackRF stopped streaming", file=sys.stderr)
+                    print(f"# {dev.name} stopped streaming{': ' + dev.error if dev.error else ''}", file=sys.stderr)
                     rc = 1
                     break
                 continue
@@ -254,7 +255,7 @@ def capture_live(args, model: NetworkMap, ctl: Control, sink: MapSink) -> int:
                 model.channel_status(cur, _noise(demod))
                 ctl.update(
                     clip=100.0 * stream.clip / max(1, 2 * stream.samples),
-                    dropped=100.0 * dev.dropped_bytes / max(1, dev.received_bytes),
+                    dropped=cli.sdr_dropped(dev),
                     cpu=100.0 * busy / max(1e-9, now - t_begin),
                     noise=_noise(demod),
                 )
@@ -316,7 +317,7 @@ def main(args) -> int:
     try:
         if live:
             hop = f"hopping {channels}, {args.dwell:g} s each" if len(channels) > 1 else f"channel {channels[0]}"
-            print(f"# HackRF: {hop}", file=sys.stderr)
+            print(f"# live: {hop}", file=sys.stderr)
             return capture_live(args, model, ctl, sink)
         load_inputs(args, model, ctl, sink)
         print("# all inputs loaded; the map stays up until Ctrl+C", file=sys.stderr)

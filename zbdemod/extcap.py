@@ -1,9 +1,9 @@
 """Wireshark extcap interface: live Zigbee capture from Wireshark's interface list.
 
-After `zbdemod extcap-install`, Wireshark lists "Zigbee / IEEE 802.15.4 (HackRF One)"
+After `zbdemod extcap-install`, Wireshark lists "Zigbee / IEEE 802.15.4 (HackRF One / USRP)"
 as a capture interface. Its options dialog sets the channel, gains and receiver
 options; decoded frames then appear in Wireshark live. A recording can be
-selected instead of the HackRF.
+selected instead of the radio.
 
 extcap protocol (see the Wireshark Developer's Guide, "Extcap"):
 
@@ -30,7 +30,7 @@ from . import __version__, phy
 from .pcap import LINKTYPE_IEEE802_15_4_TAP, PcapWriter
 
 INTERFACE = "zbdemod"
-DISPLAY = "Zigbee / IEEE 802.15.4 (HackRF One)"
+DISPLAY = "Zigbee / IEEE 802.15.4 (HackRF One / USRP)"
 HELP_URL = "https://github.com/venglin/zigbee-sniffer"
 WRAPPER = "zbdemod-extcap"
 DEFAULT_CHANNEL = 11
@@ -68,8 +68,8 @@ def config_text() -> str:
         "arg {number=3}{call=--amp}{display=RF amplifier (+14 dB)}"
         "{tooltip=HackRF front-end amplifier; often damaged, leave off if signals vanish}"
         "{type=boolflag}{default=false}{group=Radio}",
-        "arg {number=4}{call=--serial}{display=HackRF serial number}"
-        "{tooltip=Empty = first HackRF found}{type=string}{group=Radio}",
+        "arg {number=4}{call=--serial}{display=Serial number}"
+        "{tooltip=HackRF or USRP serial number; empty = first one found}{type=string}{group=Radio}",
         "arg {number=5}{call=--bad}{display=Include frames with a bad FCS}"
         "{tooltip=Wireshark marks them as having a wrong FCS}{type=boolflag}{default=false}{group=Receiver}",
         "arg {number=6}{call=--method}{display=Symbol decoder}{type=selector}{group=Receiver}",
@@ -78,9 +78,19 @@ def config_text() -> str:
         "arg {number=7}{call=--threshold}{display=Detection threshold}"
         "{tooltip=0 = default for the decoder (0.22 coherent, 0.45 discriminator)}"
         "{type=double}{range=0,1}{default=0}{group=Receiver}",
-        "arg {number=8}{call=--file}{display=Decode a recording instead of the HackRF}"
-        "{tooltip=.cs8 or .cf32 file made with 'zbdemod record' (uses its .json sidecar)}"
+        "arg {number=8}{call=--file}{display=Decode a recording instead of the radio}"
+        "{tooltip=.cs8, .cs16 or .cf32 file made with 'zbdemod record' (uses its .json sidecar)}"
         "{type=fileselect}{mustexist=true}{group=Input}",
+        "arg {number=9}{call=--sdr}{display=Radio}{type=selector}{group=Radio}",
+        "value {arg=9}{value=auto}{display=auto (HackRF, else USRP)}{default=true}",
+        "value {arg=9}{value=hackrf}{display=HackRF One}{default=false}",
+        "value {arg=9}{value=uhd}{display=USRP B200/B210 (UHD)}{default=false}",
+        "arg {number=10}{call=--gain}{display=USRP gain (dB)}"
+        "{tooltip=UHD RX gain, B210: 0-76 dB; lower it if signals clip}"
+        "{type=integer}{range=0,76}{default=70}{group=Radio}",
+        "arg {number=11}{call=--antenna}{display=USRP antenna port}{type=selector}{group=Radio}",
+        "value {arg=11}{value=RX2}{display=RX2}{default=true}",
+        "value {arg=11}{value=TX/RX}{display=TX/RX}{default=false}",
     ]
     return "\n".join(lines) + "\n"
 
@@ -100,6 +110,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--vga", type=int, default=30)
     p.add_argument("--amp", action="store_true")
     p.add_argument("--serial", default="")
+    p.add_argument("--sdr", choices=["auto", "hackrf", "uhd"], default="auto")
+    p.add_argument("--gain", type=float, default=70.0)
+    p.add_argument("--antenna", default="RX2")
     p.add_argument("--bad", action="store_true")
     p.add_argument("--method", choices=["coherent", "disc"], default="coherent")
     p.add_argument("--threshold", type=float, default=0.0)
@@ -194,9 +207,11 @@ def capture(args) -> int:
             return 1
         return 0
 
-    from .hackrf import HackRFError
-
     ns = SimpleNamespace(
+        sdr=args.sdr,
+        gain=args.gain,
+        antenna=args.antenna,
+        uhd_args="",
         channel=args.channel,
         offset=cli.DEFAULT_OFFSET,
         fs=cli.DEFAULT_FS,
@@ -211,8 +226,9 @@ def capture(args) -> int:
     _stop_with_parent()
     try:
         return cli.run_live(ns, printer, verbose=False)
-    except HackRFError as exc:
-        print(f"HackRF: {exc}", file=sys.stderr)
+    except SystemExit as exc:  # no radio: open_sdr() explains why
+        if exc.code not in (None, 0):
+            print(exc.code if isinstance(exc.code, str) else "no radio", file=sys.stderr)
         return 1
 
 

@@ -679,6 +679,7 @@ function renderHeader() {
     }
   }
   chip.className = cls;
+  chip.title = src.radio ?? "";
   chip.lastElementChild.textContent = text;
 
   const st = [];
@@ -689,7 +690,7 @@ function renderHeader() {
     if (src.mode === "live") {
       if (src.noise != null) st.push(`<span class="num">noise ${fmt(src.noise, 1, " dBFS")}</span>`);
       if (src.cpu != null) st.push(`<span class="num ${src.cpu > 90 ? "warn" : ""}">CPU ${src.cpu.toFixed(0)} %</span>`);
-      if (src.clip > 0.1) st.push(`<span class="warn num" title="Lower the VGA gain (--vga)">clipping ${src.clip.toFixed(2)} %</span>`);
+      if (src.clip > 0.1) st.push(`<span class="warn num" title="${src.sdr === "cs16" ? "Lower the gain (--gain)" : "Lower the VGA gain (--vga)"}">clipping ${src.clip.toFixed(2)} %</span>`);
       if (src.dropped > 0.5) st.push(`<span class="warn num" title="USB samples dropped">dropped ${src.dropped.toFixed(1)} %</span>`);
     }
   }

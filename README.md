@@ -1,7 +1,7 @@
 # zigbee-sniffer
 
-A software receiver for IEEE 802.15.4 / Zigbee (2.4 GHz O-QPSK PHY) for the **HackRF One**,
-written in Python with only `numpy` and `scipy`.
+A software receiver for IEEE 802.15.4 / Zigbee (2.4 GHz O-QPSK PHY) for the **HackRF One**
+and **USRP B200/B210** (and its clones), written in Python with only `numpy` and `scipy`.
 
 It demodulates frames in real time, checks the FCS, prints a decoded MAC / Zigbee NWK
 summary of every frame and writes a PCAP that Wireshark dissects down to Zigbee APS/ZCL.
@@ -20,7 +20,7 @@ Highlights:
   Together they decode 50 % of frames at **−4 dB SNR** (2 MHz bandwidth), about 8 dB better
   than a classic FM-discriminator receiver (included for comparison).
 - **Robust.** It is tested with ±150 kHz carrier offset and ±100 ppm clock drift, and keeps
-  the HackRF DC spike out of band by tuning the LO 2 MHz off the channel.
+  the SDR's DC spike out of band by tuning the LO 2 MHz off the channel.
 - **Fast enough.** About 2.5× real time on a desktop CPU (≈35 % of one core live).
 - **Wireshark ready.** It writes `LINKTYPE_IEEE802_15_4_TAP` PCAPs with the channel number,
   and offers a live capture interface (extcap) in Wireshark's interface list.
@@ -29,7 +29,7 @@ Highlights:
   router mesh with link costs, device models and network events.
 - **Decryption** of Zigbee NWK frames with network keys from your own configuration
   (AES-CCM\*, pure Python).
-- **No GNU Radio.** libhackrf is driven directly through `ctypes`.
+- **No GNU Radio.** libhackrf and UHD's C API are driven directly through `ctypes`.
 
 ![zbdemod map: live map of a real Zigbee network on channel 11, decrypted with its network key](examples/map-example.png)
 
@@ -49,7 +49,9 @@ python -m venv .venv
 pip install -e ".[test]"
 ```
 
-Requirements: Python ≥ 3.10, `numpy`, `scipy` and **libhackrf**:
+Requirements: Python ≥ 3.10, `numpy`, `scipy` and the driver library of your radio.
+
+**HackRF One** needs **libhackrf**:
 
 - **Windows:** install [PothosSDR](https://downloads.myriadrf.org/builds/PothosSDR/).
   `hackrf.dll` is looked up in PothosSDR, radioconda, SDRangel and Universal Radio Hacker.
@@ -57,9 +59,19 @@ Requirements: Python ≥ 3.10, `numpy`, `scipy` and **libhackrf**:
 - **Linux / macOS:** install libhackrf from your package manager (`libhackrf0`,
   `hackrf` in Homebrew). The library is found via `ctypes.util.find_library`.
 
-Development and real-world testing were done on Windows 11 with PothosSDR. The DSP and
-tests also run on Linux (see CI), but the HackRF path on Linux/macOS has not been tested
-with hardware.
+**USRP B200/B210** (and clones) needs **UHD** 4.x with the B2xx FPGA images. Check it with
+`uhd_find_devices`. The Python bindings of UHD are not needed.
+
+- **Windows:** install UHD from Ettus (it also installs the USB driver). `uhd.dll` is
+  looked up in `C:\Program Files\UHD\bin`, PothosSDR and radioconda; set `UHD_DLL` to use
+  another one. Unless `UHD_IMAGES_DIR` is set, the FPGA images next to that `uhd.dll`
+  are used.
+- **Linux / macOS:** install `libuhd` from your package manager (or radioconda) and run
+  `uhd_images_downloader`. The library is found via `ctypes.util.find_library`.
+
+Development and real-world testing were done on Windows 11 with PothosSDR (HackRF One)
+and UHD 4.11 (a B210 clone over USB 3). The DSP and tests also run on Linux (see CI),
+but the radios on Linux/macOS have not been tested with hardware.
 
 ## Usage
 
@@ -79,7 +91,11 @@ zbdemod map
 # decode one channel live and save a PCAP (Ctrl+C stops)
 zbdemod live -c 15 --pcap ch15.pcap
 
-# record raw IQ (int8, 16 MB/s) with a .json sidecar, decode it later
+# the same with a USRP B210 (--sdr auto, the default, takes a HackRF if one answers)
+zbdemod live -c 15 --sdr uhd
+
+# record raw IQ with a .json sidecar, decode it later
+# (HackRF: int8 .cs8, 16 MB/s; USRP: int16 .cs16, 32 MB/s)
 zbdemod record -c 15 -d 20 -o ch15.cs8
 zbdemod file ch15.cs8 --pcap ch15.pcap
 
@@ -97,15 +113,20 @@ Common options:
 | `--hex` | print frame bytes |
 | `--keys FILE` | decrypt with your network key(s), see below (default: `$ZBDEMOD_KEYS`) |
 | `--bad` | also report (and write) frames with a bad FCS |
+| `--sdr auto\|hackrf\|uhd` | radio (default `auto` or `$ZBDEMOD_SDR`: a HackRF if one answers, else a UHD device) |
+| `--serial S` | serial number of the HackRF or USRP to use |
 | `--lna N`, `--vga N` | HackRF gains (default 40 / 30 dB, see below) |
 | `--amp` | enable the HackRF +14 dB RF amplifier |
+| `--gain N\|agc` | USRP RX gain (B210: 0–76 dB, default 70, see below) or the AD9361 AGC |
+| `--antenna RX2\|TX/RX` | USRP antenna port (default `RX2`) |
+| `--uhd-args A` | extra UHD device arguments, e.g. `type=b200` |
 | `--status N` | status line every N s: noise level, clipped samples, dropped USB blocks, CPU load |
 | `--method coherent\|disc` | symbol decoder (default `coherent`) |
 | `--detector diff\|disc` | frame detector (default `diff`; `disc` is the only one for `--method disc`) |
 | `--threshold X` | detection threshold 0..1 (default 0.22 `diff`, 0.30 `disc`+coherent, 0.45 `disc`+`disc`) |
 
 Output columns: local time, channel, signal power in dBFS, SNR relative to the running
-noise floor, carrier offset of the transmitter relative to the HackRF, an approximate LQI
+noise floor, carrier offset of the transmitter relative to the SDR, an approximate LQI
 derived from chip errors, PSDU length, then the decoded frame. MAC flags: `S` security,
 `P` frame pending, `A` ACK requested.
 
@@ -117,9 +138,9 @@ Install the extcap interface once:
 zbdemod extcap-install            # remove with: zbdemod extcap-install --uninstall
 ```
 
-Wireshark then lists **Zigbee / IEEE 802.15.4 (HackRF One)** as a capture interface.
-Its options (the gear icon) set the channel, gains, decoder and detection threshold,
-or select a recording instead of the HackRF. Frames appear live. The interface also
+Wireshark then lists **Zigbee / IEEE 802.15.4 (HackRF One / USRP)** as a capture interface.
+Its options (the gear icon) set the radio, channel, gains, decoder and detection threshold,
+or select a recording instead of the radio. Frames appear live. The interface also
 works from tshark, e.g. `tshark -i zbdemod -o extcap.zbdemod.channel:15`.
 
 Without extcap, stream PCAP through a pipe instead. Frame lines then go to stderr:
@@ -131,7 +152,7 @@ zbdemod live -c 15 --pcap - | wireshark -k -i -
 ### Network map in the browser
 
 ```sh
-zbdemod map                          # HackRF on channel 11
+zbdemod map                          # radio on channel 11
 zbdemod map -c 11-26 --dwell 15      # hop over all channels, 15 s each
 zbdemod map --read capture.pcapng    # from a Wireshark / tshark / zbdemod capture
 zbdemod map --file ch15.cs8          # from a raw IQ recording
@@ -154,10 +175,10 @@ and updates live (see the screenshot at the top):
   and a MAC ACK confirms it. Routers lower the NWK radius by one before they rebroadcast,
   so a relay sent with radius R−1 was heard straight from the originator. That gives
   links and hop counts to the coordinator. Source routes add inferred (dashed) links.
-- **Per device:** signal and SNR at the HackRF, frequency offset, frames sent and
+- **Per device:** signal and SNR at the receiver, frequency offset, frames sent and
   received, NWK frame counter, first and last heard, neighbours.
 - **Channel strip** with the activity on each channel. Click a channel to retune the
-  HackRF, or *Hop all* to cycle through all 16.
+  radio, or *Hop all* to cycle through all 16.
 - **Frame log**, filtered to the selected device.
 
 Drag a device to pin it (double-click releases it). Positions survive a reload.
@@ -167,7 +188,7 @@ PAN/short address), or zigbee2mqtt's `configuration.yaml` or `database.db`. `--p
 saves the frames heard meanwhile. The page is served on 127.0.0.1 only, unless you
 pass `--host`.
 
-The map shows what the radio hears from where the HackRF is. Devices out of its range
+The map shows what the radio hears from where the antenna is. Devices out of its range
 appear only when others address them (drawn hollow). Without the key, links between two
 routers that never send each other a unicast frame stay invisible, because the neighbour
 tables in Link Status frames are encrypted. With `--keys` (next section) they appear.
@@ -203,7 +224,7 @@ ZCL (cluster and command names, attribute reads, writes and reports).
 In the map the key adds:
 
 - **router-to-router links from Link Status** with the link cost in both directions,
-  coloured from 1 (best) to 7 (worst), even for routers the HackRF cannot hear but whose
+  coloured from 1 (best) to 7 (worst), even for routers the receiver cannot hear but whose
   neighbours it can;
 - **neighbour and routing tables** answered to a coordinator scan (e.g. zigbee2mqtt's
   network map): end devices with their parents, LQI, next hops;
@@ -237,10 +258,18 @@ The HackRF RF amplifier (`--amp`) is a common failure point (it is easily damage
 strong signals or ESD). If enabling it makes signals disappear instead of getting 14 dB
 stronger, the amplifier is broken. Leave it off.
 
+On a **B210** the default `--gain 70` came from an A/B test on a real network (gain
+switched at random every 2.3 s for 5 minutes). Below about 60 dB the 12-bit ADC noise
+dominates and fewer frames decode. Between 62 and 74 dB the results were similar. From
+74 dB on, the strongest nearby devices started to clip. The noise floor then sits around
+−47 dBFS. Connect the antenna to **RX2** (`--antenna TX/RX` for the other port). UHD prints
+an `O` when the host does not keep up; the `dropped` figure of the status line counts
+these overflows (as an estimate: one receive block each).
+
 ## How it works
 
 ```
-HackRF 8 Msps, LO = channel + 2 MHz        (HackRF DC spike falls outside the channel)
+SDR 8 Msps, LO = channel + 2 MHz           (the DC spike falls outside the channel)
   → mix by +2 MHz                          (periodic table: fs/4 → j^n)
   → 1.3 MHz low-pass FIR, decimate ×2 → 4 Msps (2 samples per chip)
   → frame detection (default "diff"):
@@ -332,7 +361,9 @@ counts one device of a neighbouring network:
 | `zbdemod/netmap.py` | network model for the map: networks, devices, roles, links |
 | `zbdemod/webmap.py`, `zbdemod/web/` | `map` command: HTTP server, capture loop, browser page |
 | `zbdemod/extcap.py` | Wireshark extcap interface |
+| `zbdemod/radio.py` | picks and opens the SDR (`--sdr`) |
 | `zbdemod/hackrf.py` | `ctypes` binding to libhackrf (streaming RX, retuning) |
+| `zbdemod/usrp.py` | `ctypes` binding to UHD's C API for USRP B200/B210 (streaming RX, retuning) |
 | `zbdemod/sim.py` | channel simulator (CFO, phase, clock drift, AWGN, IF offset) |
 | `zbdemod/cli.py` | `live`, `scan`, `record`, `file`, `map`, `selftest`, `extcap-install` commands |
 | `examples/` | synthetic IQ recording (encrypted with the made-up `synthetic.key`), its decoded PCAP, the generator script, and a screenshot of the map |
@@ -372,8 +403,8 @@ The tests need no hardware. They cover:
   so the decoder is the limit again. Coherent reception could in theory go ~3 dB lower.
   Candidates: forward-backward phase smoothing and a decision-directed CFO estimate over
   the whole frame.
-- Several channels at once: at 20 Msps the HackRF covers four Zigbee channels, which a
-  polyphase channelizer could split.
+- Several channels at once: at 20 Msps the HackRF covers four Zigbee channels (a B210
+  up to 56 MHz, i.e. all 16), which a polyphase channelizer could split.
 
 ## License
 

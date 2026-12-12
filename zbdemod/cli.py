@@ -7,6 +7,9 @@
     python -m zbdemod file   cap.cs8 [--pcap out.pcap]     decode a recording
     python -m zbdemod map    [-c 11-26] [--read cap.pcap]  live network map in the browser
     python -m zbdemod selftest                             synthetic end-to-end test
+
+The radio is a HackRF One or a UHD device (USRP B200/B210 and clones): --sdr
+auto (default: HackRF if one answers, else UHD), hackrf or uhd.
     python -m zbdemod extcap-install                       add the Wireshark capture interface
 """
 
@@ -26,7 +29,8 @@ from .demod import Demodulator, Frame
 from .pcap import PcapWriter
 
 DEFAULT_FS = 8e6
-DEFAULT_OFFSET = 2e6  # tune LO 2 MHz above the channel -> keeps the HackRF DC spike out
+DEFAULT_OFFSET = 2e6  # tune LO 2 MHz above the channel -> keeps the SDR's DC spike out
+SETTLE_S = 0.08  # samples to drop after a retune (PLL settling)
 
 
 # ------------------------------------------------------------------ helpers
@@ -48,6 +52,19 @@ def int8_to_complex(raw: bytes | np.ndarray) -> np.ndarray:
     a = np.frombuffer(raw, dtype=np.int8) if isinstance(raw, (bytes, bytearray)) else raw
     a = a[: len(a) // 2 * 2]
     return (a.astype(np.float32) * (1 / 128)).view(np.complex64)
+
+
+def int16_to_complex(raw: bytes | np.ndarray) -> np.ndarray:
+    a = np.frombuffer(raw[: len(raw) // 2 * 2], dtype="<i2") if isinstance(raw, (bytes, bytearray)) else raw
+    a = a[: len(a) // 2 * 2]
+    return (a.astype(np.float32) * (1 / 32768)).view(np.complex64)
+
+
+# Raw sample formats: (numpy dtype, bytes per complex sample, clip level, converter)
+SAMPLE_FORMATS = {
+    "cs8": (np.int8, 2, 127, int8_to_complex),
+    "cs16": (np.dtype("<i2"), 4, 32000, int16_to_complex),
+}
 
 
 class PipeClosed(Exception):
@@ -157,21 +174,32 @@ def make_demod(args, channel: int | None, offset: float, fs: float) -> Demodulat
 
 
 # --------------------------------------------------------------- live/scan
-def _open_hackrf(args, channel: int):
-    from .hackrf import HackRF
+def open_sdr(args, channel: int):
+    """Open the SDR chosen with --sdr, tuned to `channel`; exits with a message
+    when there is none."""
+    from .radio import RadioError, open_radio
 
-    dev = HackRF(serial=args.serial)
-    lo = phy.channel_freq(channel) + args.offset
-    dev.configure(lo, args.fs, args.lna, args.vga, args.amp)
-    return dev
+    try:
+        return open_radio(args, channel)
+    except RadioError as exc:
+        raise SystemExit(f"zbdemod: {exc}") from exc
+
+
+def sdr_dropped(dev) -> float:
+    """Percentage of samples lost (queue full, or UHD overflows ~ one block each)."""
+    lost = dev.dropped_bytes
+    blk = getattr(dev, "block_samples", 0) * dev.bytes_per_sample
+    lost += getattr(dev, "overflows", 0) * blk
+    return 100.0 * lost / max(1, dev.received_bytes + lost)
 
 
 class _Stream:
-    """Pulls blocks from the HackRF queue and feeds the demodulator."""
+    """Pulls blocks from the SDR queue and feeds the demodulator."""
 
     def __init__(self, dev, fs: float):
         self.dev = dev
         self.fs = fs
+        self.dtype, self.bps, self.clip_level, self.convert = SAMPLE_FORMATS[dev.sample_format]
         self.t0: float | None = None
         self.samples = 0
         self.clip = 0
@@ -193,19 +221,19 @@ class _Stream:
                 blocks.append(self.dev.queue.get_nowait())
             except _q.Empty:
                 break
-        raw = np.frombuffer(b"".join(blocks), dtype=np.int8)
+        raw = np.frombuffer(b"".join(blocks), dtype=self.dtype)
         if self.t0 is None:
             self.t0 = time.time() - len(raw) / 2 / self.fs
         self.samples += len(raw) // 2
-        self.clip += int(np.count_nonzero((raw == 127) | (raw == -128)))
-        return int8_to_complex(raw)
+        self.clip += int(np.count_nonzero((raw >= self.clip_level) | (raw <= -self.clip_level)))
+        return self.convert(raw)
 
 
 def _status(demod: Demodulator, dev, stream: _Stream, extra: str = "") -> None:
     nf = demod.noise_floor
     nf_s = f"{10 * np.log10(nf):.1f}dBFS" if nf else "?"
     clip = 100.0 * stream.clip / max(1, 2 * stream.samples)
-    dropped = 100.0 * dev.dropped_bytes / max(1, dev.received_bytes)
+    dropped = sdr_dropped(dev)
     print(
         f"# noise {nf_s}  clip {clip:.3f}%  detections {demod.stats['detections']}  "
         f"ok {demod.stats['ok']}  badFCS {demod.stats['bad_fcs']}  dropped {dropped:.1f}%  {extra}",
@@ -215,18 +243,17 @@ def _status(demod: Demodulator, dev, stream: _Stream, extra: str = "") -> None:
 
 
 def run_live(args, printer: Printer, verbose: bool = True) -> int:
-    """Receive one channel with the HackRF until Ctrl+C, the duration, or the
+    """Receive one channel with the SDR until Ctrl+C, the duration, or the
     PCAP consumer closing its end (Wireshark stopping the capture)."""
     channel = args.channel
-    dev = _open_hackrf(args, channel)
+    dev = open_sdr(args, channel)
     demod = make_demod(args, channel, args.offset, args.fs)
     stream = _Stream(dev, args.fs)
     if verbose:
         print(
-            f"# HackRF: ch{channel} {phy.channel_freq(channel) / 1e6:.0f} MHz, LO "
+            f"# ch{channel} {phy.channel_freq(channel) / 1e6:.0f} MHz, LO "
             f"{(phy.channel_freq(channel) + args.offset) / 1e6:.3f} MHz, fs {args.fs / 1e6:g} Msps, "
-            f"LNA {dev.lna_db} dB, VGA {dev.vga_db} dB, amp {'on' if dev.amp else 'off'}, "
-            f"BB filter {dev.bb_filter_hz / 1e6:g} MHz.  Ctrl+C to stop.",
+            f"{dev.describe()}.  Ctrl+C to stop.",
             file=sys.stderr,
         )
     dev.start()
@@ -240,7 +267,7 @@ def run_live(args, printer: Printer, verbose: bool = True) -> int:
             iq = stream.next_iq()
             if iq is None:
                 if not dev.is_streaming():
-                    print("# HackRF stopped streaming", file=sys.stderr)
+                    print(f"# {dev.name} stopped streaming{': ' + dev.error if dev.error else ''}", file=sys.stderr)
                     rc = 1
                     break
                 continue
@@ -269,11 +296,12 @@ def cmd_live(args) -> int:
 
 def cmd_scan(args) -> int:
     channels = parse_channels(args.channels)
-    dev = _open_hackrf(args, channels[0])
+    dev = open_sdr(args, channels[0])
     printer = make_printer(args)
     stream = _Stream(dev, args.fs)
     summary = {ch: {"frames": 0, "bad": 0, "pans": set(), "srcs": set()} for ch in channels}
-    settle = int(0.08 * args.fs) * 2  # bytes to drop after retune
+    settle = int(SETTLE_S * args.fs)
+    print(f"# {dev.describe()}", file=sys.stderr)
     print(
         f"# scanning channels {channels}, {args.dwell:g} s each, {args.loops} loop(s). Ctrl+C to stop.",
         file=sys.stderr,
@@ -329,25 +357,23 @@ def cmd_scan(args) -> int:
 
 
 def cmd_record(args) -> int:
-    from .hackrf import HackRF
-
     channel = args.channel
     lo = phy.channel_freq(channel) + args.offset
     out = Path(args.output)
-    n_bytes = int(args.duration * args.fs) * 2
-    with HackRF(serial=args.serial) as dev:
-        dev.configure(lo, args.fs, args.lna, args.vga, args.amp)
+    with open_sdr(args, channel) as dev:
+        n_bytes = int(args.duration * args.fs) * dev.bytes_per_sample
         meta = {
-            "format": "cs8",
+            "format": dev.sample_format,
             "sample_rate": args.fs,
             "lo_freq": lo,
             "channel": channel,
             "offset_hz": args.offset,
-            "lna_db": dev.lna_db,
-            "vga_db": dev.vga_db,
-            "amp": dev.amp,
+            "radio": dev.describe(),
             "start_time": time.time(),
         }
+        for k in ("lna_db", "vga_db", "amp", "gain_db", "antenna"):
+            if hasattr(dev, k):
+                meta[k] = getattr(dev, k)
         written = 0
         dev.start()
         with open(out, "wb") as f:
@@ -356,9 +382,10 @@ def cmd_record(args) -> int:
                 blk = blk[: n_bytes - written]
                 f.write(blk)
                 written += len(blk)
-        dropped = dev.dropped_bytes
+        dropped = sdr_dropped(dev)
+        bps = dev.bytes_per_sample
     out.with_suffix(out.suffix + ".json").write_text(json.dumps(meta, indent=2))
-    print(f"wrote {written / 2 / args.fs:.2f} s ({written / 1e6:.0f} MB) to {out}; dropped {dropped} bytes")
+    print(f"wrote {written / bps / args.fs:.2f} s ({written / 1e6:.0f} MB) to {out}; dropped {dropped:.2f} %")
     return 0
 
 
@@ -376,12 +403,12 @@ def decode_file(args, printer: Printer, verbose: bool = True) -> int:
     fs = args.fs or meta.get("sample_rate", DEFAULT_FS)
     offset = args.offset if args.offset is not None else meta.get("offset_hz", 0.0)
     channel = args.channel or meta.get("channel")
-    fmt = args.format or meta.get("format") or ("cf32" if path.suffix in (".cf32", ".cfile", ".fc32") else "cs8")
-    t_start = meta.get("start_time", path.stat().st_mtime - path.stat().st_size / (2 if fmt == "cs8" else 8) / fs)
+    fmt = args.format or meta.get("format") or _format_from_suffix(path)
+    item = SAMPLE_FORMATS[fmt][1] if fmt in SAMPLE_FORMATS else 8
+    t_start = meta.get("start_time", path.stat().st_mtime - path.stat().st_size / item / fs)
     demod = make_demod(args, channel, offset, fs)
     if verbose:
         print(f"# {path}: {fmt}, fs {fs / 1e6:g} Msps, offset {offset / 1e6:g} MHz, ch {channel}", file=sys.stderr)
-    item = 2 if fmt == "cs8" else 8
     chunk = 1 << 20
     t = time.perf_counter()
     total = 0
@@ -390,8 +417,8 @@ def decode_file(args, printer: Printer, verbose: bool = True) -> int:
             raw = f.read(chunk * item)
             if not raw:
                 break
-            if fmt == "cs8":
-                iq = int8_to_complex(raw)
+            if fmt in SAMPLE_FORMATS:
+                iq = SAMPLE_FORMATS[fmt][3](raw)
             else:
                 iq = np.frombuffer(raw[: len(raw) // 8 * 8], dtype=np.complex64)
             total += len(iq)
@@ -407,6 +434,15 @@ def decode_file(args, printer: Printer, verbose: bool = True) -> int:
             file=sys.stderr,
         )
     return 0
+
+
+def _format_from_suffix(path: Path) -> str:
+    suffix = path.suffix.lower()
+    if suffix in (".cf32", ".cfile", ".fc32"):
+        return "cf32"
+    if suffix in (".cs16", ".sc16"):
+        return "cs16"
+    return "cs8"
 
 
 def cmd_selftest(args) -> int:
@@ -433,7 +469,9 @@ def cmd_selftest(args) -> int:
 
 # --------------------------------------------------------------------- main
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="zbdemod", description="IEEE 802.15.4 / Zigbee demodulator for HackRF One")
+    p = argparse.ArgumentParser(
+        prog="zbdemod", description="IEEE 802.15.4 / Zigbee demodulator for HackRF One and USRP B200/B210"
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def common(sp, radio: bool):
@@ -470,14 +508,31 @@ def build_parser() -> argparse.ArgumentParser:
             help="SHR correlation threshold 0..1 (default 0.22 diff / 0.30 disc+coherent / 0.45 disc)",
         )
         if radio:
+            from .radio import DEFAULT_UHD_GAIN, SDRS, gain_arg
+
+            sp.add_argument(
+                "--sdr",
+                choices=SDRS,
+                default=None,
+                help="radio: hackrf, uhd (USRP B200/B210 and clones) or auto (default, or $ZBDEMOD_SDR): "
+                "HackRF if one answers, else UHD",
+            )
             sp.add_argument("--fs", type=float, default=DEFAULT_FS, help="sample rate [Hz] (default 8e6)")
             sp.add_argument("--offset", type=float, default=DEFAULT_OFFSET, help="LO offset [Hz] (default 2e6)")
             # Lower gains leave the int8 ADC quantisation noise dominant (measured:
             # 32/20 -> noise -52 dBFS, ~3x fewer frames). Lower VGA if clip% > 0.1.
-            sp.add_argument("--lna", type=int, default=40, help="LNA gain 0-40 dB, step 8 (default 40)")
-            sp.add_argument("--vga", type=int, default=30, help="VGA gain 0-62 dB, step 2 (default 30)")
-            sp.add_argument("--amp", action="store_true", help="enable the +14 dB RF amplifier")
-            sp.add_argument("--serial", help="HackRF serial number")
+            sp.add_argument("--lna", type=int, default=40, help="HackRF LNA gain 0-40 dB, step 8 (default 40)")
+            sp.add_argument("--vga", type=int, default=30, help="HackRF VGA gain 0-62 dB, step 2 (default 30)")
+            sp.add_argument("--amp", action="store_true", help="enable the HackRF +14 dB RF amplifier")
+            sp.add_argument(
+                "--gain",
+                type=gain_arg,
+                default=DEFAULT_UHD_GAIN,
+                help=f"UHD RX gain in dB (B210: 0-76, default {DEFAULT_UHD_GAIN:g}) or 'agc'",
+            )
+            sp.add_argument("--antenna", default="RX2", help="UHD RX antenna port: RX2 (default) or TX/RX")
+            sp.add_argument("--uhd-args", default="", help="extra UHD device arguments, e.g. type=b200")
+            sp.add_argument("--serial", help="serial number of the HackRF or USRP to use")
 
     sp = sub.add_parser("live", help="decode a channel live")
     sp.add_argument("-c", "--channel", type=int, required=True, help="channel 11..26")
@@ -493,19 +548,19 @@ def build_parser() -> argparse.ArgumentParser:
     common(sp, True)
     sp.set_defaults(func=cmd_scan)
 
-    sp = sub.add_parser("record", help="record raw int8 IQ to a file")
+    sp = sub.add_parser("record", help="record raw IQ to a file (cs8 from a HackRF, cs16 from a USRP)")
     sp.add_argument("-c", "--channel", type=int, required=True)
     sp.add_argument("-d", "--duration", type=float, required=True, help="seconds")
     sp.add_argument("-o", "--output", required=True)
     common(sp, True)
     sp.set_defaults(func=cmd_record)
 
-    sp = sub.add_parser("file", help="decode a recording (cs8 / cf32)")
+    sp = sub.add_parser("file", help="decode a recording (cs8 / cs16 / cf32)")
     sp.add_argument("input")
     sp.add_argument("--fs", type=float, help="sample rate (default: sidecar or 8e6)")
     sp.add_argument("--offset", type=float, help="LO offset of the recording (default: sidecar or 0)")
     sp.add_argument("--channel", type=int)
-    sp.add_argument("--format", choices=["cs8", "cf32"])
+    sp.add_argument("--format", choices=["cs8", "cs16", "cf32"])
     common(sp, False)
     sp.set_defaults(func=cmd_file)
 
@@ -513,12 +568,12 @@ def build_parser() -> argparse.ArgumentParser:
         "map",
         help="map of the Zigbee networks in range, live in the browser",
         description="Serve a live map of the networks, devices and radio links heard "
-        "(HackRF, recordings or PCAP files) and open it in the browser.",
+        "(HackRF / USRP, recordings or PCAP files) and open it in the browser.",
     )
     sp.add_argument(
         "-c",
         "--channels",
-        help="channel(s) for the HackRF: 15, or 11-26 / 11,15,20,25 to hop (default 11); "
+        help="channel(s) for the radio: 15, or 11-26 / 11,15,20,25 to hop (default 11); "
         "can be changed from the page",
     )
     sp.add_argument("--dwell", type=float, default=5.0, help="seconds per channel when hopping (default 5)")
@@ -526,13 +581,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--read",
         action="append",
         metavar="PCAP",
-        help="build the map from a PCAP/PCAPNG capture instead of the HackRF (repeatable)",
+        help="build the map from a PCAP/PCAPNG capture instead of the radio (repeatable)",
     )
     sp.add_argument(
         "--file",
         action="append",
         metavar="REC",
-        help="build the map from a raw IQ recording (.cs8/.cf32 + .json sidecar) instead of the HackRF (repeatable)",
+        help="build the map from a raw IQ recording (.cs8/.cs16/.cf32 + .json sidecar) instead of the radio (repeatable)",
     )
     sp.add_argument(
         "--names",
