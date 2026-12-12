@@ -234,6 +234,9 @@ def _status(demod: Demodulator, dev, stream: _Stream, extra: str = "") -> None:
     nf_s = f"{10 * np.log10(nf):.1f}dBFS" if nf else "?"
     clip = 100.0 * stream.clip / max(1, 2 * stream.samples)
     dropped = sdr_dropped(dev)
+    clock = dev.clock_status() if hasattr(dev, "clock_status") else ""
+    if clock:
+        extra = f"{clock}  {extra}"
     print(
         f"# noise {nf_s}  clip {clip:.3f}%  detections {demod.stats['detections']}  "
         f"ok {demod.stats['ok']}  badFCS {demod.stats['bad_fcs']}  dropped {dropped:.1f}%  {extra}",
@@ -508,7 +511,7 @@ def build_parser() -> argparse.ArgumentParser:
             help="SHR correlation threshold 0..1 (default 0.22 diff / 0.30 disc+coherent / 0.45 disc)",
         )
         if radio:
-            from .radio import DEFAULT_UHD_GAIN, SDRS, gain_arg
+            from .radio import DEFAULT_PPS_SECONDS, DEFAULT_UHD_GAIN, SDRS, gain_arg, ppm_arg
 
             sp.add_argument(
                 "--sdr",
@@ -533,6 +536,19 @@ def build_parser() -> argparse.ArgumentParser:
             sp.add_argument("--antenna", default="RX2", help="UHD RX antenna port: RX2 (default) or TX/RX")
             sp.add_argument("--uhd-args", default="", help="extra UHD device arguments, e.g. type=b200")
             sp.add_argument("--serial", help="serial number of the HackRF or USRP to use")
+            sp.add_argument(
+                "--ppm",
+                type=ppm_arg,
+                default=0.0,
+                help="frequency correction: the reference oscillator error in ppm (+ = runs fast), "
+                "or 'pps' to measure and track it with a 1 PPS pulse on the USRP time input (GPS)",
+            )
+            sp.add_argument(
+                "--pps-seconds",
+                type=float,
+                default=DEFAULT_PPS_SECONDS,
+                help=f"--ppm pps: seconds of PPS measured before receiving starts (default {DEFAULT_PPS_SECONDS:g})",
+            )
 
     sp = sub.add_parser("live", help="decode a channel live")
     sp.add_argument("-c", "--channel", type=int, required=True, help="channel 11..26")

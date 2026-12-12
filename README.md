@@ -94,6 +94,9 @@ zbdemod live -c 15 --pcap ch15.pcap
 # the same with a USRP B210 (--sdr auto, the default, takes a HackRF if one answers)
 zbdemod live -c 15 --sdr uhd
 
+# ... with its reference oscillator measured against a GPS PPS pulse
+zbdemod live -c 15 --sdr uhd --ppm pps
+
 # record raw IQ with a .json sidecar, decode it later
 # (HackRF: int8 .cs8, 16 MB/s; USRP: int16 .cs16, 32 MB/s)
 zbdemod record -c 15 -d 20 -o ch15.cs8
@@ -120,6 +123,8 @@ Common options:
 | `--gain N\|agc` | USRP RX gain (B210: 0–76 dB, default 70, see below) or the AD9361 AGC |
 | `--antenna RX2\|TX/RX` | USRP antenna port (default `RX2`) |
 | `--uhd-args A` | extra UHD device arguments, e.g. `type=b200` |
+| `--ppm X\|pps` | frequency correction: the oscillator error in ppm, or `pps` to measure and track it from a PPS pulse (USRP, see below) |
+| `--pps-seconds N` | how long `--ppm pps` measures before receiving starts (default 5) |
 | `--status N` | status line every N s: noise level, clipped samples, dropped USB blocks, CPU load |
 | `--method coherent\|disc` | symbol decoder (default `coherent`) |
 | `--detector diff\|disc` | frame detector (default `diff`; `disc` is the only one for `--method disc`) |
@@ -266,6 +271,32 @@ dominates and fewer frames decode. Between 62 and 74 dB the results were similar
 an `O` when the host does not keep up; the `dropped` figure of the status line counts
 these overflows (as an estimate: one receive block each).
 
+### Frequency correction (PPS)
+
+The SDR's reference oscillator is a few ppm off, and every carrier offset (the `cfo`
+column, and the per-device CFO in the map) includes that error: 1 ppm is 2.4 kHz at
+2.4 GHz. Decoding does not need a correction (the receiver handles ±150 kHz), but with
+one the `cfo` column shows each transmitter's own crystal error.
+
+`--ppm X` applies a known error (+ = the oscillator runs fast) to every tune request, for
+both radios. `--ppm pps` measures it on a USRP with a 1 PPS pulse on its time input
+(`time_source=external`), e.g. a B210 clone with a GPS module that only delivers the
+pulse, not a disciplined 10 MHz (no GPSDO). The device clock comes from the same oscillator
+as the LO. UHD latches it at every pulse, so the device seconds counted per real second
+give the error. The first `--pps-seconds` (5 s) are measured before receiving starts,
+then a background thread keeps a least-squares fit over the last 60 pulses (31 ns
+master-clock ticks and the PPS jitter average out to ~0.01 ppm). When the oscillator
+drifts, for example while the board warms up, the correction moves to the FPGA's digital
+down-converter only. The RF PLL keeps its lock, so the stream is not interrupted.
+Channel changes tune with the current value. The status line, the radio's description
+and the map show the value in use, e.g. `PPS -0.894 ppm`. If the pulses stop, the last
+value is kept (`PPS lost, holding`).
+
+The GPS needs a fix (an antenna with a view of the sky) before most modules output the
+pulse. Without one, `--ppm pps` stops with "no PPS pulse on the time input". Measured on
+a B210 clone: −0.89 ppm. With the correction, the median CFO of all 17 devices on the
+network moved by −2.15 kHz (0.89 ppm × 2405 MHz).
+
 ## How it works
 
 ```
@@ -385,6 +416,8 @@ The tests need no hardware. They cover:
 - SFD alignment when a detection is forced 1–2 symbols off;
 - an ACK 192 µs after a data frame;
 - no false frames on pure noise;
+- the PPS frequency estimate (tick quantisation, jitter, missed pulses, glitches), the
+  direction of the ppm correction, the DSP-only drift trim, and SDR/option selection;
 - the PCAP layout, PCAP/PCAPNG reading, PCAP streaming to stdout and the extcap interface;
 - the network map: ACK matching, roles, parent links, broadcast-relay links and hop counts,
   source routes, merging a device's IEEE and short-address records, device names, and

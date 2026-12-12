@@ -107,6 +107,7 @@ class HackRF:
         self._lock = threading.Lock()
         self._cb = _CALLBACK(self._on_samples)  # keep a reference!
         self.streaming = False
+        self.ppm = 0.0  # crystal error (+ = runs fast); tune requests are divided by 1 + ppm*1e-6
 
     def _check(self, rc: int, what: str) -> None:
         if rc != 0:
@@ -129,8 +130,19 @@ class HackRF:
         bw = lib.hackrf_compute_baseband_filter_bw(int(bw))
         self._check(lib.hackrf_set_baseband_filter_bandwidth(dev, bw), "set_baseband_filter")
         self.set_gains(lna_db, vga_db, amp)
-        self._check(lib.hackrf_set_freq(dev, int(round(freq_hz))), "set_freq")
+        self._set_freq(freq_hz)
         self.bb_filter_hz = bw
+
+    def _set_freq(self, freq_hz: float) -> None:
+        hz = int(round(freq_hz / (1.0 + self.ppm * 1e-6)))
+        self._check(self.lib.hackrf_set_freq(self.dev, hz), "set_freq")
+
+    def set_ppm(self, ppm: float) -> None:
+        """Fixed frequency correction for the crystal error (applies to the next tune)."""
+        self.ppm = float(ppm)
+
+    def clock_status(self) -> str:
+        return f"correction {self.ppm:+g} ppm" if self.ppm else ""
 
     def set_gains(self, lna_db: int, vga_db: int, amp: bool) -> None:
         lna = max(0, min(40, int(lna_db))) // 8 * 8
@@ -143,12 +155,12 @@ class HackRF:
     def describe(self) -> str:
         return (
             f"{self.name}, LNA {self.lna_db} dB, VGA {self.vga_db} dB, amp {'on' if self.amp else 'off'}, "
-            f"BB filter {self.bb_filter_hz / 1e6:g} MHz"
+            f"BB filter {self.bb_filter_hz / 1e6:g} MHz" + (f", {self.clock_status()}" if self.ppm else "")
         )
 
     def retune(self, freq_hz: float, settle_samples: int = 0) -> None:
         """Change frequency while streaming; drops queued and `settle_samples` of new data."""
-        self._check(self.lib.hackrf_set_freq(self.dev, int(round(freq_hz))), "set_freq")
+        self._set_freq(freq_hz)
         with self._lock:
             self._discard = settle_samples * self.bytes_per_sample
             while True:

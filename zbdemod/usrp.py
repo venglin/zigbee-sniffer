@@ -6,6 +6,14 @@ the B2xx 12-bit ADC is scaled to the full int16 range by UHD).
 
 uhd.dll / libuhd is looked up in: $UHD_DLL, the UHD installer's folder
 (C:\\Program Files\\UHD\\bin), PothosSDR, radioconda, PATH.
+
+Frequency correction: `ppm` scales every tune request. calibrate_pps() measures
+it from a 1 PPS pulse on the time input (time_source=external, e.g. a GPS
+module's timepulse): the device clock, derived from the same reference
+oscillator as the LO, is latched at each pulse, so (device seconds per real
+second - 1) is the oscillator error. A background thread keeps measuring and
+trims the DSP (CORDIC) frequency when the reference drifts, without retuning
+the RF PLL, so the stream is not interrupted.
 """
 
 from __future__ import annotations
@@ -16,6 +24,7 @@ import os
 import queue
 import sys
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -29,6 +38,7 @@ _CANDIDATE_DIRS = [
 ]
 
 _POLICY_AUTO = 65  # UHD_TUNE_REQUEST_POLICY_AUTO
+_POLICY_NONE = 78  # UHD_TUNE_REQUEST_POLICY_NONE: leave the RF PLL as it is
 _STREAM_START = 97  # UHD_STREAM_MODE_START_CONTINUOUS
 _STREAM_STOP = 111  # UHD_STREAM_MODE_STOP_CONTINUOUS
 _MD_TIMEOUT = 0x1
@@ -38,8 +48,67 @@ FULL_SCALE = 32768.0
 CLIP_LEVEL = 32000  # |I| or |Q| at or above this counts as clipped (12-bit ADC << 4)
 
 
+PPS_MAX_ERROR_PPM = 100.0  # a pulse interval further off than this is a glitch, not 1 s
+PPS_WINDOW = 60  # pulses in the running estimate (~1 min)
+PPS_TIMEOUT_S = 2.5  # no pulse for this long = PPS lost
+PPS_TRIM_PPM = 0.01  # re-trim the DSP frequency when the estimate moves this much (24 Hz at 2.4 GHz)
+
+
 class UHDError(RuntimeError):
     pass
+
+
+class PPSEstimator:
+    """Oscillator error from the device time latched at successive PPS pulses.
+
+    The pulses are 1 s apart in real time; at each one the device clock reads
+    k * (1 + ppm * 1e-6) seconds since the first. The slope comes from a least
+    squares fit over the last `window` pulses, so tick quantisation (31 ns at a
+    32 MHz master clock) and PPS jitter average out. Missed pulses (an interval
+    of ~2 s) are counted as such; an interval that is not a whole number of
+    seconds within PPS_MAX_ERROR_PPM restarts the estimate.
+    """
+
+    def __init__(self, window: int = PPS_WINDOW):
+        self.window = window
+        self.reset()
+
+    def reset(self) -> None:
+        self.k: list[int] = []
+        self.t: list[float] = []
+        self.rejected = 0
+
+    def add(self, t_dev: float) -> bool:
+        """Record the device time of a pulse; False if it broke the sequence."""
+        if self.t:
+            d = t_dev - self.t[-1]
+            n = round(d)
+            if n < 1 or abs(d / n - 1.0) * 1e6 > PPS_MAX_ERROR_PPM:
+                self.rejected += 1
+                self.k, self.t = [0], [t_dev]
+                return False
+            self.k.append(self.k[-1] + n)
+            self.t.append(t_dev)
+            if len(self.t) > self.window + 1:
+                del self.k[0], self.t[0]
+            return True
+        self.k, self.t = [0], [t_dev]
+        return True
+
+    @property
+    def seconds(self) -> int:
+        """Real seconds spanned by the pulses in the estimate."""
+        return self.k[-1] - self.k[0] if self.k else 0
+
+    @property
+    def ppm(self) -> float | None:
+        if self.seconds < 1:
+            return None
+        k = np.asarray(self.k, dtype=np.float64)
+        t = np.asarray(self.t, dtype=np.float64) - self.t[0]
+        k -= k.mean()
+        slope = float(np.dot(k, t - t.mean()) / np.dot(k, k))
+        return (slope - 1.0) * 1e6
 
 
 class _TuneRequest(ctypes.Structure):
@@ -146,6 +215,8 @@ def _bind(lib: ctypes.CDLL) -> None:
         "uhd_rx_metadata_make": [P(vp)],
         "uhd_rx_metadata_free": [P(vp)],
         "uhd_rx_metadata_error_code": [vp, P(ctypes.c_int)],
+        "uhd_usrp_set_time_source": [vp, cp, sz],
+        "uhd_usrp_get_time_last_pps": [vp, sz, P(ctypes.c_int64), P(dbl)],
     }
     for name, args in sig.items():
         fn = getattr(lib, name)
@@ -195,6 +266,16 @@ class USRP:
         self.antenna = None
         self.bb_filter_hz = None
         self.fs = None
+        # frequency correction: requested = wanted / (1 + ppm * 1e-6)
+        self.ppm = 0.0
+        self.ppm_source: str | None = None  # None, "manual" or "PPS"
+        self._target_hz: float | None = None
+        self._tuned_ppm = 0.0
+        self._tune_lock = threading.Lock()
+        self.pps = PPSEstimator()
+        self.pps_lost = False
+        self._pps_run = False
+        self._pps_thread: threading.Thread | None = None
 
     # --------------------------------------------------------------- errors
     def _global_error(self) -> str:
@@ -255,12 +336,120 @@ class USRP:
 
     def describe(self) -> str:
         gain = "AGC" if self.gain_db is None else f"{self.gain_db:g} dB"
-        return f"{self.name}, antenna {self.antenna}, gain {gain}, analog BW {self.bb_filter_hz / 1e6:g} MHz"
+        text = f"{self.name}, antenna {self.antenna}, gain {gain}, analog BW {self.bb_filter_hz / 1e6:g} MHz"
+        clock = self.clock_status()
+        return f"{text}, {clock}" if clock else text
+
+    def clock_status(self) -> str:
+        """Frequency correction in use, e.g. 'PPS -0.895 ppm'; '' when none."""
+        if self.ppm_source == "PPS":
+            state = " (PPS lost, holding)" if self.pps_lost else ""
+            return f"PPS {self.ppm:+.3f} ppm{state}"
+        if self.ppm_source == "manual":
+            return f"correction {self.ppm:+g} ppm"
+        return ""
+
+    def set_ppm(self, ppm: float) -> None:
+        """Fixed frequency correction (oscillator error in ppm, + = runs fast)."""
+        self.ppm = float(ppm)
+        self.ppm_source = "manual" if ppm else None
+        if self._target_hz is not None:
+            self._tune(self._target_hz)
+
+    def _corrected(self, freq_hz: float) -> float:
+        return float(freq_hz) / (1.0 + self.ppm * 1e-6)
 
     def _tune(self, freq_hz: float) -> None:
-        req = _TuneRequest(float(freq_hz), _POLICY_AUTO, 0.0, _POLICY_AUTO, 0.0, b"")
-        res = _TuneResult()
-        self._check(self.lib.uhd_usrp_set_rx_freq(self.dev, ctypes.byref(req), 0, ctypes.byref(res)), "set_rx_freq")
+        with self._tune_lock:
+            self._target_hz = float(freq_hz)
+            self._tuned_ppm = self.ppm
+            req = _TuneRequest(self._corrected(freq_hz), _POLICY_AUTO, 0.0, _POLICY_AUTO, 0.0, b"")
+            res = _TuneResult()
+            self._check(
+                self.lib.uhd_usrp_set_rx_freq(self.dev, ctypes.byref(req), 0, ctypes.byref(res)), "set_rx_freq"
+            )
+
+    def _trim(self) -> None:
+        """Apply a changed ppm to the current frequency through the DSP (CORDIC)
+        only: the RF PLL keeps its lock and the stream goes on uninterrupted."""
+        with self._tune_lock:
+            if self._target_hz is None:
+                return
+            self._tuned_ppm = self.ppm
+            req = _TuneRequest(self._corrected(self._target_hz), _POLICY_NONE, 0.0, _POLICY_AUTO, 0.0, b"")
+            res = _TuneResult()
+            self._check(
+                self.lib.uhd_usrp_set_rx_freq(self.dev, ctypes.byref(req), 0, ctypes.byref(res)), "set_rx_freq (trim)"
+            )
+
+    # ------------------------------------------------------------------ PPS
+    def _last_pps(self) -> float:
+        full, frac = ctypes.c_int64(), ctypes.c_double()
+        self._check(
+            self.lib.uhd_usrp_get_time_last_pps(self.dev, 0, ctypes.byref(full), ctypes.byref(frac)),
+            "get_time_last_pps",
+        )
+        return full.value + frac.value
+
+    def calibrate_pps(self, seconds: float = 5.0, track: bool = True) -> float:
+        """Measure the oscillator error from the PPS input over `seconds`, use it
+        for every tune from now on and (track=True) keep refining it in the
+        background. Raises UHDError when no regular 1 PPS arrives."""
+        self._check(self.lib.uhd_usrp_set_time_source(self.dev, b"external", 0), "set_time_source(external)")
+        need = max(1, int(round(seconds)))
+        est = self.pps
+        est.reset()
+        last = self._last_pps()  # latched before the switch: not a pulse we saw
+        t_edge = time.monotonic()
+        while est.seconds < need:
+            time.sleep(0.05)
+            now = self._last_pps()
+            if now != last:
+                last, t_edge = now, time.monotonic()
+                est.add(now)
+                if est.rejected > 3:
+                    raise UHDError("the PPS input is not a regular 1 pulse per second")
+            elif time.monotonic() - t_edge > PPS_TIMEOUT_S:
+                raise UHDError(
+                    "no PPS pulse on the time input; a GPS module gives one only with a fix "
+                    "(antenna with a view of the sky)"
+                )
+        self.ppm = est.ppm
+        self.ppm_source = "PPS"
+        self.pps_lost = False
+        if self._target_hz is not None:
+            self._tune(self._target_hz)
+        if track:
+            self._pps_run = True
+            self._pps_thread = threading.Thread(target=self._pps_loop, args=(last,), name="uhd-pps", daemon=True)
+            self._pps_thread.start()
+        return self.ppm
+
+    def _pps_loop(self, last: float) -> None:
+        t_edge = time.monotonic()
+        while self._pps_run:
+            time.sleep(0.1)
+            try:
+                now = self._last_pps()
+            except UHDError:
+                continue
+            if now == last:
+                if time.monotonic() - t_edge > PPS_TIMEOUT_S:
+                    self.pps_lost = True  # keep the last estimate
+                continue
+            last, t_edge = now, time.monotonic()
+            if self.pps_lost:  # pulses are back: the gap is fine, the estimator copes
+                self.pps_lost = False
+            self.pps.add(now)
+            ppm = self.pps.ppm
+            if ppm is None or self.pps.seconds < 5:
+                continue
+            self.ppm = ppm
+            if abs(ppm - self._tuned_ppm) >= PPS_TRIM_PPM:
+                try:
+                    self._trim()
+                except UHDError:
+                    pass
 
     def retune(self, freq_hz: float, settle_samples: int = 0) -> None:
         """Change frequency while streaming; drops queued and `settle_samples` of new data."""
@@ -346,6 +535,10 @@ class USRP:
 
     def close(self) -> None:
         self.stop()
+        self._pps_run = False
+        if self._pps_thread:
+            self._pps_thread.join(timeout=2)
+            self._pps_thread = None
         lib = self.lib
         if self.md:
             lib.uhd_rx_metadata_free(ctypes.byref(self.md))

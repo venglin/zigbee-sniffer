@@ -28,6 +28,7 @@ from types import SimpleNamespace
 
 from . import __version__, phy
 from .pcap import LINKTYPE_IEEE802_15_4_TAP, PcapWriter
+from .radio import ppm_arg
 
 INTERFACE = "zbdemod"
 DISPLAY = "Zigbee / IEEE 802.15.4 (HackRF One / USRP)"
@@ -91,6 +92,10 @@ def config_text() -> str:
         "arg {number=11}{call=--antenna}{display=USRP antenna port}{type=selector}{group=Radio}",
         "value {arg=11}{value=RX2}{display=RX2}{default=true}",
         "value {arg=11}{value=TX/RX}{display=TX/RX}{default=false}",
+        "arg {number=12}{call=--ppm}{display=Frequency correction (ppm)}"
+        "{tooltip=Reference oscillator error in ppm, or 'pps' to measure it from a GPS PPS pulse "
+        "on the USRP time input}"
+        "{type=string}{default=0}{validation=^(pps|[-+]?[0-9]+([.][0-9]+)?)$}{group=Radio}",
     ]
     return "\n".join(lines) + "\n"
 
@@ -113,6 +118,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sdr", choices=["auto", "hackrf", "uhd"], default="auto")
     p.add_argument("--gain", type=float, default=70.0)
     p.add_argument("--antenna", default="RX2")
+    p.add_argument("--ppm", type=ppm_arg, default=0.0)
     p.add_argument("--bad", action="store_true")
     p.add_argument("--method", choices=["coherent", "disc"], default="coherent")
     p.add_argument("--threshold", type=float, default=0.0)
@@ -211,6 +217,7 @@ def capture(args) -> int:
         sdr=args.sdr,
         gain=args.gain,
         antenna=args.antenna,
+        ppm=args.ppm,
         uhd_args="",
         channel=args.channel,
         offset=cli.DEFAULT_OFFSET,

@@ -258,6 +258,7 @@ def capture_live(args, model: NetworkMap, ctl: Control, sink: MapSink) -> int:
                     dropped=cli.sdr_dropped(dev),
                     cpu=100.0 * busy / max(1e-9, now - t_begin),
                     noise=_noise(demod),
+                    radio=dev.describe(),  # follows the PPS frequency correction
                 )
     except KeyboardInterrupt:
         pass

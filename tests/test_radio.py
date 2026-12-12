@@ -140,3 +140,142 @@ def test_cli_accepts_uhd_options():
     assert (args.sdr, args.gain, args.antenna) == ("uhd", None, "TX/RX")
     args = cli.build_parser().parse_args(["scan"])
     assert args.sdr is None and args.gain == radio.DEFAULT_UHD_GAIN
+
+
+# ------------------------------------------------------------ ppm / PPS
+def _pps_times(ppm, n, start=1234.5, tick=1 / 32e6, jitter_s=0.0, seed=1):
+    rng = np.random.default_rng(seed)
+    k = np.arange(n)
+    t = start + k * (1 + ppm * 1e-6) + rng.normal(0, jitter_s, n) if jitter_s else start + k * (1 + ppm * 1e-6)
+    return np.round(t / tick) * tick  # the device latches whole master-clock ticks
+
+
+def test_pps_estimator_quantised_and_jittery():
+    est = usrp.PPSEstimator()
+    for t in _pps_times(-0.895, 11, jitter_s=30e-9):
+        assert est.add(float(t))
+    assert est.seconds == 10
+    assert est.ppm == pytest.approx(-0.895, abs=0.01)
+
+
+def test_pps_estimator_missed_pulse_and_glitch():
+    est = usrp.PPSEstimator()
+    t = list(_pps_times(2.5, 8))
+    del t[3]  # a pulse the poller did not see: 2 s interval
+    for x in t:
+        assert est.add(float(x))
+    assert est.seconds == 7 and est.ppm == pytest.approx(2.5, abs=0.01)
+    assert not est.add(t[-1] + 0.5)  # not a whole second: start again from here
+    assert est.rejected == 1 and est.seconds == 0 and est.ppm is None
+
+
+def test_pps_estimator_window():
+    est = usrp.PPSEstimator(window=10)
+    for x in _pps_times(1.0, 30):
+        est.add(float(x))
+    assert est.seconds == 10
+
+
+class _FakeUHD:
+    """Just enough of uhd.dll for USRP(): records tune requests and serves
+    PPS times from a reference oscillator `ppm` off."""
+
+    def __init__(self, ppm=0.0, pps=True):
+        self.ppm, self.pps, self.n = ppm, pps, 0
+        self.tunes = []
+        self.time_source = None
+
+    def __getattr__(self, name):
+        return lambda *a: 0
+
+    def uhd_usrp_make(self, ptr, args):
+        ptr._obj.value = 1
+        return 0
+
+    def uhd_usrp_set_rx_freq(self, dev, req, chan, res):
+        r = req._obj
+        self.tunes.append((r.target_freq, r.rf_freq_policy))
+        return 0
+
+    def uhd_usrp_set_time_source(self, dev, src, mb):
+        self.time_source = src
+        return 0
+
+    def uhd_usrp_get_time_last_pps(self, dev, mb, full, frac):
+        if self.pps:
+            self.n += 1  # a new pulse on every poll keeps the test fast
+        t = float(_pps_times(self.ppm, self.n + 1)[-1])
+        full._obj.value, frac._obj.value = int(t), t - int(t)
+        return 0
+
+
+def _fake_usrp(monkeypatch, **kw):
+    lib = _FakeUHD(**kw)
+    monkeypatch.setattr(usrp, "_load_library", lambda: lib)
+    monkeypatch.setattr(usrp, "_bind", lambda lib: None)
+    return usrp.USRP(), lib
+
+
+def test_usrp_pps_correction_scales_tune(monkeypatch):
+    dev, lib = _fake_usrp(monkeypatch, ppm=-0.895)
+    dev._tune(2407e6)
+    assert lib.tunes[-1] == (2407e6, usrp._POLICY_AUTO)
+    ppm = dev.calibrate_pps(5, track=False)
+    assert lib.time_source == b"external"
+    assert ppm == pytest.approx(-0.895, abs=0.01)
+    # a slow oscillator puts the LO low: ask for proportionally more
+    target, policy = lib.tunes[-1]
+    assert target == pytest.approx(2407e6 / (1 - 0.895e-6), abs=30) and policy == usrp._POLICY_AUTO
+    assert dev.clock_status().startswith(("PPS -0.89", "PPS -0.90"))
+    dev.ppm = -0.5  # drift: trimmed by the DSP only, the RF PLL is left alone
+    dev._trim()
+    target, policy = lib.tunes[-1]
+    assert target == pytest.approx(2407e6 / (1 - 0.5e-6), abs=1) and policy == usrp._POLICY_NONE
+    dev.close()
+
+
+def test_usrp_no_pps(monkeypatch):
+    monkeypatch.setattr(usrp, "PPS_TIMEOUT_S", 0.2)
+    dev, _ = _fake_usrp(monkeypatch, pps=False)
+    with pytest.raises(usrp.UHDError, match="no PPS pulse"):
+        dev.calibrate_pps(5, track=False)
+
+
+def test_usrp_manual_ppm(monkeypatch):
+    dev, lib = _fake_usrp(monkeypatch)
+    dev.set_ppm(2.0)
+    dev._tune(2480e6)
+    assert lib.tunes[-1][0] == pytest.approx(2480e6 / (1 + 2e-6))
+    assert dev.clock_status() == "correction +2 ppm"
+
+
+def test_hackrf_manual_ppm():
+    calls = []
+    dev = object.__new__(hackrf.HackRF)
+    dev.lib = SimpleNamespace(hackrf_set_freq=lambda d, hz: calls.append(hz) or 0)
+    dev.dev = None
+    dev.ppm = 0.0
+    dev._set_freq(2405e6)
+    dev.set_ppm(-10)
+    dev._set_freq(2405e6)
+    assert calls == [2405000000, round(2405e6 / (1 - 10e-6))]
+
+
+def test_ppm_option(monkeypatch):
+    assert radio.ppm_arg("PPS") == "pps" and radio.ppm_arg("-1.5") == -1.5
+    args = cli.build_parser().parse_args(["live", "-c", "11", "--ppm", "pps", "--pps-seconds", "10"])
+    assert (args.ppm, args.pps_seconds) == ("pps", 10.0)
+    assert cli.build_parser().parse_args(["map"]).ppm == 0.0
+    # PPS lives on the USRP: auto skips the HackRF, an explicit HackRF is refused
+    monkeypatch.setattr(radio, "_open_hackrf", lambda args, lo: pytest.fail("HackRF must not be tried"))
+    monkeypatch.setattr(radio, "_open_uhd", lambda args, lo: "usrp")
+    assert radio.open_radio(_args(ppm="pps"), 11) == "usrp"
+    with pytest.raises(radio.RadioError, match="no PPS input"):
+        radio.open_radio(_args(sdr="hackrf", ppm="pps"), 11)
+
+    def no_pps(args, lo):
+        raise usrp.UHDError("no PPS pulse on the time input")
+
+    monkeypatch.setattr(radio, "_open_uhd", no_pps)
+    with pytest.raises(radio.RadioError, match="^UHD: no PPS pulse"):
+        radio.open_radio(_args(ppm="pps"), 11)
