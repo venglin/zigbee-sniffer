@@ -279,3 +279,17 @@ def test_ppm_option(monkeypatch):
     monkeypatch.setattr(radio, "_open_uhd", no_pps)
     with pytest.raises(radio.RadioError, match="^UHD: no PPS pulse"):
         radio.open_radio(_args(ppm="pps"), 11)
+
+
+def test_dll_folders_stay_off_the_process_search_path(monkeypatch, tmp_path):
+    """os.add_dll_directory() on an SDR bundle's folder made UHD load the bundle's
+    old MSVCP140.dll and crash; vendor DLLs are loaded by full path instead."""
+    for name in ("hackrf.dll", "libhackrf.so.0", "libhackrf.dylib"):
+        (tmp_path / name).write_bytes(b"")
+    loaded = []
+    monkeypatch.setattr(hackrf, "_CANDIDATE_DIRS", [str(tmp_path)])
+    monkeypatch.setattr(hackrf, "load_dll", lambda p: loaded.append(p) or "lib")
+    monkeypatch.setattr(hackrf.os, "add_dll_directory", lambda d: pytest.fail("process-wide DLL folder"),
+                        raising=False)
+    monkeypatch.delenv("HACKRF_DLL", raising=False)
+    assert hackrf._load_library() == "lib" and loaded[0].parent == tmp_path

@@ -147,6 +147,10 @@ Wireshark then lists **Zigbee / IEEE 802.15.4 (HackRF One / USRP)** as a capture
 Its options (the gear icon) set the radio, channel, gains, decoder and detection threshold,
 or select a recording instead of the radio. Frames appear live. The interface also
 works from tshark, e.g. `tshark -i zbdemod -o extcap.zbdemod.channel:15`.
+Wireshark shows anything an extcap prints on stderr as an error, so during a capture the
+radio libraries' messages (UHD's `[INFO]` lines, `O` on overflow) and the status lines go
+to `zbdemod-extcap.log` in the temp folder (`%TEMP%` on Windows) instead. Only real
+errors reach Wireshark, such as no radio or a radio that stopped streaming.
 
 Without extcap, stream PCAP through a pipe instead. Frame lines then go to stderr:
 

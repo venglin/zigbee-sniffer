@@ -22,7 +22,9 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
+import traceback
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -150,15 +152,106 @@ def main(argv: list[str] | None = None) -> int:
 
 
 # ------------------------------------------------------------------ capture
+LOG_NAME = "zbdemod-extcap.log"
+
+
+def divert_output() -> tuple:
+    """Wireshark reports anything an extcap writes to stderr as an error when
+    the capture ends. UHD ([INFO] lines, 'O' on overflow), libusb and our own
+    status lines all write there, so point the process's stdout and stderr
+    (file descriptors 1 and 2, and on Windows the standard handles native code
+    may use) at a log file in the temp folder. Returns (a stream on the original
+    stderr for errors Wireshark should show, the log path or None)."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    real = os.fdopen(os.dup(2), "w", buffering=1, encoding="utf-8", errors="replace")
+    path: Path | None = Path(tempfile.gettempdir()) / LOG_NAME
+    try:
+        log = open(path, "w", encoding="utf-8", errors="replace")
+    except OSError:
+        log, path = open(os.devnull, "w"), None
+    for fd in (1, 2):
+        os.dup2(log.fileno(), fd)
+    if sys.platform == "win32":
+        import ctypes
+        import msvcrt
+
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.SetStdHandle.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+        handle = msvcrt.get_osfhandle(log.fileno())
+        for std in (-11, -12):  # STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
+            kernel32.SetStdHandle(std & 0xFFFFFFFF, handle)
+    return real, path
+
+
+def _last_note(path: Path | None) -> str:
+    """The last '# ...' line our code logged (e.g. why the radio stopped)."""
+    if path is None:
+        return ""
+    sys.stderr.flush()
+    try:
+        notes = [ln[2:].strip() for ln in path.read_text(encoding="utf-8", errors="replace").splitlines()
+                 if ln.startswith("# ")]
+    except OSError:
+        return ""
+    return notes[-1] if notes else ""
+
+
 def _raise_interrupt(signum, frame) -> None:
     raise KeyboardInterrupt
 
 
+def _parent_pids() -> list[int]:
+    """Parent and grandparent process ids (Windows). From a virtual environment,
+    Scripts\\python.exe is a launcher that runs the real interpreter as its child:
+    when Wireshark terminates the wrapper's cmd.exe the launcher lives on, so the
+    grandparent has to be watched as well."""
+    import ctypes
+    from ctypes import wintypes as w
+
+    class Entry(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", w.DWORD),
+            ("cntUsage", w.DWORD),
+            ("th32ProcessID", w.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", w.DWORD),
+            ("cntThreads", w.DWORD),
+            ("th32ParentProcessID", w.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", w.DWORD),
+            ("szExeFile", ctypes.c_wchar * 260),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    kernel32.CreateToolhelp32Snapshot.argtypes = [w.DWORD, w.DWORD]
+    kernel32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(Entry)]
+    kernel32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(Entry)]
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    parents: dict[int, int] = {}
+    snap = kernel32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if snap and snap != ctypes.c_void_p(-1).value:
+        e = Entry()
+        e.dwSize = ctypes.sizeof(Entry)
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            parents[e.th32ProcessID] = e.th32ParentProcessID
+            ok = kernel32.Process32NextW(snap, ctypes.byref(e))
+        kernel32.CloseHandle(snap)
+    pids = [os.getppid()]
+    grand = parents.get(pids[0])
+    if grand:
+        pids.append(grand)
+    return pids
+
+
 def _stop_with_parent() -> None:
     """Raise KeyboardInterrupt in the main thread when we should stop, so the
-    HackRF is closed cleanly: on SIGTERM (Wireshark on Linux/macOS), or when the
-    parent process dies (Windows: Wireshark terminates the .bat wrapper's cmd.exe,
-    which would otherwise leave this process running with the HackRF open)."""
+    radio is closed cleanly: on SIGTERM (Wireshark on Linux/macOS), or when the
+    parent or grandparent process dies (Windows: Wireshark terminates the .bat
+    wrapper's cmd.exe, which would otherwise leave this process running with the
+    radio open)."""
     if hasattr(signal, "SIGTERM"):
         try:
             signal.signal(signal.SIGTERM, _raise_interrupt)
@@ -173,25 +266,28 @@ def _stop_with_parent() -> None:
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.OpenProcess.restype = ctypes.c_void_p
     kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
-    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-    handle = kernel32.OpenProcess(SYNCHRONIZE, 0, os.getppid())
-    if not handle:
+    kernel32.WaitForMultipleObjects.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32]
+    handles = [h for h in (kernel32.OpenProcess(SYNCHRONIZE, 0, pid) for pid in _parent_pids()) if h]
+    if not handles:
         return
+    array = (ctypes.c_void_p * len(handles))(*handles)
 
     def watch() -> None:
-        kernel32.WaitForSingleObject(handle, 0xFFFFFFFF)
+        kernel32.WaitForMultipleObjects(len(handles), array, 0, 0xFFFFFFFF)  # any of them
         _thread.interrupt_main()
 
     threading.Thread(target=watch, daemon=True).start()
 
 
 def capture(args) -> int:
+    err, log = divert_output()
+    see_log = f" (log: {log})" if log else ""
     from . import cli
 
     try:
         fifo = open(args.fifo, "wb", buffering=0)
     except OSError as exc:
-        print(f"cannot open {args.fifo}: {exc}", file=sys.stderr)
+        print(f"cannot open {args.fifo}: {exc}", file=err)
         return 1
     writer = PcapWriter(fifo)
     printer = cli.Printer(False, writer, quiet=True, pcap_bad=args.bad)
@@ -209,7 +305,7 @@ def capture(args) -> int:
         except cli.PipeClosed:
             pass
         except (OSError, ValueError) as exc:
-            print(f"cannot decode {args.file}: {exc}", file=sys.stderr)
+            print(f"cannot decode {args.file}: {exc}", file=err)
             return 1
         return 0
 
@@ -232,11 +328,18 @@ def capture(args) -> int:
     )
     _stop_with_parent()
     try:
-        return cli.run_live(ns, printer, verbose=False)
+        rc = cli.run_live(ns, printer, verbose=False)
     except SystemExit as exc:  # no radio: open_sdr() explains why
         if exc.code not in (None, 0):
-            print(exc.code if isinstance(exc.code, str) else "no radio", file=sys.stderr)
+            print(exc.code if isinstance(exc.code, str) else "no radio", file=err)
         return 1
+    except Exception as exc:
+        traceback.print_exc()  # into the log
+        print(f"zbdemod: {type(exc).__name__}: {exc}{see_log}", file=err)
+        return 1
+    if rc:
+        print(f"zbdemod: {_last_note(log) or 'capture failed'}{see_log}", file=err)
+    return rc
 
 
 # ------------------------------------------------------------------ install

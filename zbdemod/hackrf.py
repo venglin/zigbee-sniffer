@@ -40,6 +40,20 @@ class _Transfer(ctypes.Structure):
 _CALLBACK = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(_Transfer))
 
 
+# LoadLibraryExW flags: the DLL's own folder, then the application and system
+# folders. Not PATH, and not os.add_dll_directory(): that is process-wide, and
+# with an SDR bundle's folder on it the next library loaded picks up the bundle's
+# copies of shared DLLs (PothosSDR's old MSVCP140.dll crashes UHD 4.11).
+_SEARCH_DLL_LOAD_DIR_THEN_DEFAULT = 0x00000100 | 0x00001000
+
+
+def load_dll(path: Path) -> ctypes.CDLL:
+    """Load a vendor DLL by full path; its dependencies come from its own folder."""
+    if sys.platform == "win32":
+        return ctypes.CDLL(str(path), winmode=_SEARCH_DLL_LOAD_DIR_THEN_DEFAULT)
+    return ctypes.CDLL(str(path))
+
+
 def _load_library() -> ctypes.CDLL:
     names = ["hackrf.dll"] if sys.platform == "win32" else ["libhackrf.so.0", "libhackrf.dylib"]
     paths: list[Path] = []
@@ -51,9 +65,7 @@ def _load_library() -> ctypes.CDLL:
             paths.append(Path(d) / name)
     for p in paths:
         if p.is_file():
-            if sys.platform == "win32":
-                os.add_dll_directory(str(p.parent))  # for libusb-1.0.dll next to it
-            return ctypes.CDLL(str(p))
+            return load_dll(p)
     found = ctypes.util.find_library("hackrf")
     if found:
         return ctypes.CDLL(found)

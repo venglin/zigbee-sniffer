@@ -29,6 +29,8 @@ from pathlib import Path
 
 import numpy as np
 
+from .hackrf import load_dll
+
 _CANDIDATE_DIRS = [
     r"C:\Program Files\UHD\bin",
     r"C:\Program Files (x86)\UHD\bin",
@@ -166,10 +168,8 @@ def _library_paths() -> list[Path]:
 def _load_library() -> ctypes.CDLL:
     for p in _library_paths():
         if p.is_file():
-            if sys.platform == "win32":
-                os.add_dll_directory(str(p.parent))  # libusb-1.0.dll and friends
             _default_images_dir(p.parent)
-            return ctypes.CDLL(str(p))
+            return load_dll(p)  # libusb-1.0.dll from the same folder
     found = ctypes.util.find_library("uhd")
     if found:
         return ctypes.CDLL(found)

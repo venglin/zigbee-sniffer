@@ -65,14 +65,45 @@ def test_extcap_main_answers_queries(capsys):
     assert extcap.main(["--extcap-dlts", "--extcap-interface", "other"]) == 1
 
 
+def _temp_env(tmp_path):
+    import os
+
+    return {**os.environ, "TEMP": str(tmp_path), "TMP": str(tmp_path), "TMPDIR": str(tmp_path)}
+
+
 def test_extcap_capture_from_recording(tmp_path):
     fifo = tmp_path / "fifo.pcap"  # Wireshark passes a FIFO / named pipe; a file works the same
-    rc = extcap.main(
-        ["--capture", "--extcap-interface", "zbdemod", "--fifo", str(fifo), "--file", str(SYNTHETIC)]
+    res = subprocess.run(
+        [sys.executable, "-m", "zbdemod.extcap", "--capture", "--extcap-interface", "zbdemod",
+         "--fifo", str(fifo), "--file", str(SYNTHETIC)],
+        cwd=ROOT,
+        env=_temp_env(tmp_path),
+        capture_output=True,
+        timeout=120,
     )
-    assert rc == 0
+    assert res.returncode == 0, res.stderr
+    assert res.stderr == b"" and res.stdout == b""  # Wireshark shows any stderr as an error
     linktype, packets = pcap_records(fifo.read_bytes())
     assert linktype == 283 and len(packets) == 7
+
+
+def test_extcap_capture_keeps_library_noise_off_stderr(tmp_path):
+    """Native libraries (UHD logs, libusb) write straight to file descriptor 2."""
+    code = (
+        "import os, sys; from zbdemod import extcap\n"
+        "err, log = extcap.divert_output()\n"
+        "os.write(2, b'[INFO] [UHD] native noise\\n'); os.write(1, b'stdout noise\\n')\n"
+        "print('# status line', file=sys.stderr); sys.stderr.flush()\n"
+        "print('real error', file=err)\n"
+        "print(log)\n"
+    )
+    res = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=_temp_env(tmp_path), capture_output=True,
+                         timeout=60)
+    assert res.returncode == 0, res.stderr
+    assert res.stderr.decode().strip() == "real error" and res.stdout == b""
+    log = (tmp_path / extcap.LOG_NAME).read_text()
+    assert "native noise" in log and "stdout noise" in log and "# status line" in log
+    assert extcap._last_note(tmp_path / extcap.LOG_NAME) == "status line"
 
 
 def test_extcap_install_and_uninstall(tmp_path, capsys):
