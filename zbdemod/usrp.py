@@ -8,8 +8,8 @@ uhd.dll / libuhd is looked up in: $UHD_DLL, the UHD installer's folder
 (C:\\Program Files\\UHD\\bin), PothosSDR, radioconda, PATH.
 
 Frequency correction: `ppm` scales every tune request. calibrate_pps() measures
-it from a 1 PPS pulse on the time input (time_source=external, e.g. a GPS
-module's timepulse): the device clock, derived from the same reference
+it from a 1 PPS pulse on the time input (time_source=external, or gpsdo, where
+some FPGA images for B210 clones put the on-board GPS module's timepulse): the device clock, derived from the same reference
 oscillator as the LO, is latched at each pulse, so (device seconds per real
 second - 1) is the oscillator error. A background thread keeps measuring and
 trims the DSP (CORDIC) frequency when the reference drifts, without retuning
@@ -50,10 +50,16 @@ FULL_SCALE = 32768.0
 CLIP_LEVEL = 32000  # |I| or |Q| at or above this counts as clipped (12-bit ADC << 4)
 
 
+PPS_SOURCES = ("external", "gpsdo")  # tried in this order
 PPS_MAX_ERROR_PPM = 100.0  # a pulse interval further off than this is a glitch, not 1 s
 PPS_WINDOW = 60  # pulses in the running estimate (~1 min)
 PPS_TIMEOUT_S = 2.5  # no pulse for this long = PPS lost
 PPS_TRIM_PPM = 0.01  # re-trim the DSP frequency when the estimate moves this much (24 Hz at 2.4 GHz)
+
+
+# Receive frames UHD queues in the host. The B200 default (16 frames, ~4 ms at
+# 8 Msps) overflows when the reader thread is held up for a moment.
+_DEFAULT_ARGS = "num_recv_frames=512"
 
 
 class UHDError(RuntimeError):
@@ -235,8 +241,9 @@ class USRP:
         self.lib = lib = _load_library()
         _bind(lib)
         dev_args = ",".join(a for a in (args, f"serial={serial}" if serial else "") if a)
+        make_args = dev_args if "num_recv_frames" in dev_args else ",".join(a for a in (dev_args, _DEFAULT_ARGS) if a)
         self.dev = ctypes.c_void_p()
-        rc = lib.uhd_usrp_make(ctypes.byref(self.dev), dev_args.encode())
+        rc = lib.uhd_usrp_make(ctypes.byref(self.dev), make_args.encode())
         if rc != 0 or not self.dev:
             raise UHDError(f"cannot open a USRP ({dev_args or 'first device'}): {self._global_error()}")
         self.rx = ctypes.c_void_p()
@@ -394,9 +401,35 @@ class USRP:
     def calibrate_pps(self, seconds: float = 5.0, track: bool = True) -> float:
         """Measure the oscillator error from the PPS input over `seconds`, use it
         for every tune from now on and (track=True) keep refining it in the
-        background. Raises UHDError when no regular 1 PPS arrives."""
-        self._check(self.lib.uhd_usrp_set_time_source(self.dev, b"external", 0), "set_time_source(external)")
+        background. Raises UHDError when no regular 1 PPS arrives on any of
+        PPS_SOURCES."""
         need = max(1, int(round(seconds)))
+        errors = []
+        for source in PPS_SOURCES:
+            try:
+                last = self._measure_pps(source, need)
+                break
+            except UHDError as exc:
+                errors.append(exc)
+        else:
+            raise errors[0]
+        self.ppm = self.pps.ppm
+        self.ppm_source = "PPS"
+        self.pps_lost = False
+        if self._target_hz is not None:
+            self._tune(self._target_hz)
+        if track:
+            self._pps_run = True
+            self._pps_thread = threading.Thread(target=self._pps_loop, args=(last,), name="uhd-pps", daemon=True)
+            self._pps_thread.start()
+        return self.ppm
+
+    def _measure_pps(self, source: str, need: int) -> float:
+        """Fill self.pps with `need` seconds of pulses from one time source;
+        returns the device time of the last pulse."""
+        self._check(
+            self.lib.uhd_usrp_set_time_source(self.dev, source.encode(), 0), f"set_time_source({source})"
+        )
         est = self.pps
         est.reset()
         last = self._last_pps()  # latched before the switch: not a pulse we saw
@@ -414,16 +447,7 @@ class USRP:
                     "no PPS pulse on the time input; a GPS module gives one only with a fix "
                     "(antenna with a view of the sky)"
                 )
-        self.ppm = est.ppm
-        self.ppm_source = "PPS"
-        self.pps_lost = False
-        if self._target_hz is not None:
-            self._tune(self._target_hz)
-        if track:
-            self._pps_run = True
-            self._pps_thread = threading.Thread(target=self._pps_loop, args=(last,), name="uhd-pps", daemon=True)
-            self._pps_thread.start()
-        return self.ppm
+        return last
 
     def _pps_loop(self, last: float) -> None:
         t_edge = time.monotonic()

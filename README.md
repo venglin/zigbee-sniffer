@@ -284,7 +284,8 @@ one the `cfo` column shows each transmitter's own crystal error.
 
 `--ppm X` applies a known error (+ = the oscillator runs fast) to every tune request, for
 both radios. `--ppm pps` measures it on a USRP with a 1 PPS pulse on its time input
-(`time_source=external`), e.g. a B210 clone with a GPS module that only delivers the
+(`time_source=external`, then `gpsdo`, where some FPGA images for clones put the
+on-board GPS), e.g. a B210 clone with a GPS module that only delivers the
 pulse, not a disciplined 10 MHz (no GPSDO). The device clock comes from the same oscillator
 as the LO. UHD latches it at every pulse, so the device seconds counted per real second
 give the error. The first `--pps-seconds` (5 s) are measured before receiving starts,

@@ -54,7 +54,23 @@ def load_dll(path: Path) -> ctypes.CDLL:
     return ctypes.CDLL(str(path))
 
 
+def _preload_uhd_libusb() -> None:
+    """Windows keeps one libusb-1.0.dll per process. When $UHD_DLL names a UHD
+    that needs a newer libusb than PothosSDR's, load that one first, so that UHD
+    still loads after libhackrf (--sdr auto); libhackrf works with either."""
+    uhd = os.environ.get("UHD_DLL")
+    if sys.platform != "win32" or not uhd:
+        return
+    libusb = Path(uhd).parent / "libusb-1.0.dll"
+    if libusb.is_file():
+        try:
+            load_dll(libusb)
+        except OSError:
+            pass
+
+
 def _load_library() -> ctypes.CDLL:
+    _preload_uhd_libusb()
     names = ["hackrf.dll"] if sys.platform == "win32" else ["libhackrf.so.0", "libhackrf.dylib"]
     paths: list[Path] = []
     env = os.environ.get("HACKRF_DLL")

@@ -180,8 +180,8 @@ class _FakeUHD:
     """Just enough of uhd.dll for USRP(): records tune requests and serves
     PPS times from a reference oscillator `ppm` off."""
 
-    def __init__(self, ppm=0.0, pps=True):
-        self.ppm, self.pps, self.n = ppm, pps, 0
+    def __init__(self, ppm=0.0, pps=True, source=b"external"):
+        self.ppm, self.pps, self.n, self.pps_on = ppm, pps, 0, source
         self.tunes = []
         self.time_source = None
 
@@ -190,6 +190,7 @@ class _FakeUHD:
 
     def uhd_usrp_make(self, ptr, args):
         ptr._obj.value = 1
+        self.args = args
         return 0
 
     def uhd_usrp_set_rx_freq(self, dev, req, chan, res):
@@ -202,7 +203,7 @@ class _FakeUHD:
         return 0
 
     def uhd_usrp_get_time_last_pps(self, dev, mb, full, frac):
-        if self.pps:
+        if self.pps and self.time_source == self.pps_on:
             self.n += 1  # a new pulse on every poll keeps the test fast
         t = float(_pps_times(self.ppm, self.n + 1)[-1])
         full._obj.value, frac._obj.value = int(t), t - int(t)
@@ -232,6 +233,20 @@ def test_usrp_pps_correction_scales_tune(monkeypatch):
     target, policy = lib.tunes[-1]
     assert target == pytest.approx(2407e6 / (1 - 0.5e-6), abs=1) and policy == usrp._POLICY_NONE
     dev.close()
+
+
+def test_usrp_pps_on_gpsdo(monkeypatch):
+    monkeypatch.setattr(usrp, "PPS_TIMEOUT_S", 0.2)
+    dev, lib = _fake_usrp(monkeypatch, ppm=1.5, source=b"gpsdo")
+    assert dev.calibrate_pps(5, track=False) == pytest.approx(1.5, abs=0.01)
+    assert lib.time_source == b"gpsdo"
+
+
+def test_usrp_buffers(monkeypatch):
+    _, lib = _fake_usrp(monkeypatch)
+    assert lib.args == b"num_recv_frames=512"
+    usrp.USRP(serial="X", args="num_recv_frames=64")
+    assert lib.args == b"num_recv_frames=64,serial=X"
 
 
 def test_usrp_no_pps(monkeypatch):
